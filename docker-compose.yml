@@ -1,0 +1,20 @@
+services:
+  parcelmap:
+    build:
+      context: .
+      args:
+        # Set by the deploy host's CI hook; see the Dockerfile.
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    restart: unless-stopped
+    networks:
+      - web
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.parcelmap.rule: Host(`${DOMAIN}`)
+      traefik.http.routers.parcelmap.entrypoints: websecure
+      traefik.http.routers.parcelmap.tls.certresolver: le
+      traefik.http.services.parcelmap.loadbalancer.server.port: "8080"
+
+networks:
+  web:
+    external: true
