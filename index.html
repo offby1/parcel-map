@@ -13,7 +13,12 @@
   #side { border-right:1px solid var(--line); overflow:auto; background:var(--bg); display:flex; flex-direction:column; }
   #map { height:100%; }
   header { padding:14px 16px 10px; border-bottom:1px solid var(--line); }
-  h1 { font-size:16px; margin:0 0 8px; }
+  .title { display:flex; align-items:baseline; gap:10px; margin:0 0 8px; }
+  h1 { font-size:16px; margin:0; flex:1; }
+  #version { color:var(--muted); font-size:11px; font-family:ui-monospace,monospace; }
+  #about { max-width:28em; border:1px solid #ccc; border-radius:6px; padding:4px 18px 14px; }
+  #about::backdrop { background:#0005; }
+  #about form { text-align:right; }
   #q { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; }
   #results { list-style:none; margin:6px 0 0; padding:0; max-height:200px; overflow:auto; }
   #results li { padding:6px 8px; cursor:pointer; border-radius:4px; }
@@ -41,7 +46,11 @@
 <div id="app">
   <aside id="side">
     <header>
-      <h1>King County Parcel Map</h1>
+      <div class="title">
+        <h1>King County Parcel Map</h1>
+        <span id="version"></span>
+        <a href="#" id="about-link">About</a>
+      </div>
       <input id="q" type="search" placeholder="Address or parcel number…" autocomplete="off">
       <ul id="results"></ul>
     </header>
@@ -59,6 +68,26 @@
   </aside>
   <div style="position:relative"><div id="map"></div><div id="status" hidden></div></div>
 </div>
+
+<dialog id="about">
+    <p>
+        This map mimics <a href="https://gismaps.kingcounty.gov/parcelviewer2/">https://gismaps.kingcounty.gov/parcelviewer2/</a>:
+        it shows parcel boundaries, assessed values and recent sales from
+    King County's public
+    <a href="https://gismaps.kingcounty.gov/arcgis/rest/services/Property/KingCo_PropertyInfo/MapServer" target="_blank" rel="noopener">Assessor / GIS service</a>,
+    which your browser queries directly. The county publishes the data;
+    <a href="https://claude.com/product/claude-code" target="_blank" rel="noopener">Claude Code</a>
+    (under the direction of Eric Hanchrow) wrote the code, and
+    the county has nothing to do with this site.
+  </p>
+  <p>
+    The source code is on
+    <a href="https://github.com/offby1/parcel-map" target="_blank" rel="noopener">GitHub</a>.
+  </p>
+  <form method="dialog">
+    <button>Close</button>
+  </form>
+</dialog>
 
 <script src="vendor/leaflet.js"></script>
 <script>
@@ -222,6 +251,24 @@ function goTo(f) {
     layer.eachLayer(l => { if (l.feature.properties.OBJECTID === f.properties.OBJECTID) { selected = l; l.setStyle({ color:"#d6246e", weight:3, fillOpacity:.7 }); } });
   }, 800));
 }
+
+// ---- about dialog and version ------------------------------------------
+const about = $("about");
+$("about-link").addEventListener("click", e => { e.preventDefault(); about.showModal(); });
+// A click on the backdrop is reported as a click on the dialog itself, so
+// tell the two apart by whether the click landed inside the dialog's box.
+about.addEventListener("click", e => {
+  const b = about.getBoundingClientRect();
+  if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) about.close();
+});
+
+// The image writes the deployed commit to /version.txt; show its first 7
+// characters. Running locally with `just run` there is no such file, so this
+// shows nothing.
+fetch("version.txt").then(r => r.ok ? r.text() : "").then(t => {
+  const v = t.trim();
+  if (/^[0-9a-f]{7,}$/.test(v)) $("version").textContent = v.slice(0, 7);
+}).catch(() => {});
 
 loadView();
 </script>
