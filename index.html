@@ -70,15 +70,18 @@ const money = n => n == null ? "—" : "$" + Math.round(n).toLocaleString();
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 const map = L.map("map", { zoomControl: true }).setView([47.6062, -122.3321], 17);
-const osmAttr = "© <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors";
-const streets = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
-  subdomains: "abcd", maxZoom: 20, attribution: osmAttr + " © <a href='https://carto.com/attributions'>CARTO</a>"
+const streets = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 19, attribution: "Tiles © Esri — Esri, HERE, Garmin, OpenStreetMap contributors"
 });
 const aerial = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
   maxZoom: 19, attribution: "Imagery © Esri, Maxar, Earthstar Geographics"
 });
+// OSM's public tiles reject requests with no Referer (file://) and are meant for light use only.
+const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "© <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors"
+});
 streets.addTo(map);
-L.control.layers({ "Streets": streets, "Aerial": aerial }, null, { position: "topright" }).addTo(map);
+L.control.layers({ "Streets": streets, "Aerial": aerial, "OpenStreetMap (http only)": osm }, null, { position: "topright" }).addTo(map);
 
 // ---- colouring -------------------------------------------------------
 const ramp = ["#fff7bc","#fee391","#fec44f","#fe9929","#ec7014","#cc4c02","#8c2d04"];
@@ -96,7 +99,7 @@ function fillFor(p) {
 }
 function styleFor(f) {
   const fill = fillFor(f.properties);
-  return { color:"#334", weight:1, fillColor: fill || "#000", fillOpacity: fill ? 0.55 : 0 };
+  return { color:"#334", weight:1, fillColor: fill || "#000", fillOpacity: fill ? 0.38 : 0 };
 }
 
 // ---- parcel loading --------------------------------------------------
