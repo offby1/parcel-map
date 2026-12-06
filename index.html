@@ -70,9 +70,15 @@ const money = n => n == null ? "—" : "$" + Math.round(n).toLocaleString();
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 const map = L.map("map", { zoomControl: true }).setView([47.6062, -122.3321], 17);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19, attribution: "© OpenStreetMap contributors"
-}).addTo(map);
+const osmAttr = "© <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors";
+const streets = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+  subdomains: "abcd", maxZoom: 20, attribution: osmAttr + " © <a href='https://carto.com/attributions'>CARTO</a>"
+});
+const aerial = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 19, attribution: "Imagery © Esri, Maxar, Earthstar Geographics"
+});
+streets.addTo(map);
+L.control.layers({ "Streets": streets, "Aerial": aerial }, null, { position: "topright" }).addTo(map);
 
 // ---- colouring -------------------------------------------------------
 const ramp = ["#fff7bc","#fee391","#fec44f","#fe9929","#ec7014","#cc4c02","#8c2d04"];
