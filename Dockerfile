@@ -16,6 +16,10 @@ COPY index.html /usr/share/nginx/html/index.html
 COPY vendor/ /usr/share/nginx/html/vendor/
 # The deploy host's CI hook builds from a checkout with no .git, so it passes
 # the commit in (docker-compose.yml forwards GIT_COMMIT). Served at /version.txt.
+# This base image runs as the unprivileged user 101, which can't write into the
+# root-owned html directory, so we switch to root for this one step and back.
 ARG GIT_COMMIT=
+USER root
 RUN echo "${GIT_COMMIT:-unknown}" > /usr/share/nginx/html/version.txt
+USER 101
 EXPOSE 8080
