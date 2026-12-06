@@ -20,10 +20,13 @@ run:
 test:
     node tests/check.mjs
 
-# Run all checks inside Docker, so no local Node is needed.
+# Run all checks inside Docker, so no local Node is needed. We also build the
+# production image, so that a Dockerfile mistake in the final stage rejects the
+# push in pre-receive instead of failing the deploy after git accepted it.
 [group('development')]
 check:
     docker build --target test -t parcelmap:test .
+    docker build -t parcelmap:check .
 
 # The native equivalent of `check`, run inside the Docker test stage.
 [group('development')]
