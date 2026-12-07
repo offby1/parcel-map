@@ -39,7 +39,14 @@
   h3 { font-size:13px; margin:16px 0 4px; }
   #status { position:absolute; z-index:1000; right:10px; bottom:24px; max-width:24em; background:#fffe; padding:4px 8px; border-radius:4px; font-size:12px; box-shadow:0 1px 3px #0003; }
   footer { padding:10px 16px; color:var(--muted); font-size:12px; border-top:1px solid var(--line); }
-  @media (max-width:760px){ #app{grid-template-columns:1fr; grid-template-rows: 45% 55%; } #side{order:2} }
+  /* On a phone the panel goes below the map. It takes only the height its
+     contents need, up to 55% of the screen, and scrolls past that; the map
+     gets the rest. */
+  @media (max-width:760px){
+    #app { grid-template-columns:1fr; grid-template-rows: minmax(0,1fr) auto; }
+    #side { order:2; max-height:55vh; max-height:55dvh; border-right:0; border-top:1px solid var(--line); }
+    #detail > .hint:first-child { margin:0; }
+  }
 </style>
 </head>
 <body>
@@ -114,6 +121,10 @@ const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19, attribution: "© <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors"
 });
 streets.addTo(map);
+// Leaflet notices only window resizes. On a phone the panel's height follows
+// its contents, so selecting a parcel resizes the map without resizing the
+// window; tell Leaflet when that happens, or it leaves part of the map blank.
+new ResizeObserver(() => map.invalidateSize()).observe($("map"));
 L.control.layers({ "Streets": streets, "Aerial": aerial, "OpenStreetMap (http only)": osm }, null, { position: "topright" }).addTo(map);
 
 // ---- colouring -------------------------------------------------------
