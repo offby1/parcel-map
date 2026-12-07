@@ -37,7 +37,7 @@
   td { padding:3px 0; border-top:1px solid var(--line); vertical-align:top; }
   td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
   h3 { font-size:13px; margin:16px 0 4px; }
-  #status { position:absolute; z-index:1000; right:10px; bottom:24px; background:#fffe; padding:4px 8px; border-radius:4px; font-size:12px; box-shadow:0 1px 3px #0003; }
+  #status { position:absolute; z-index:1000; right:10px; bottom:24px; max-width:24em; background:#fffe; padding:4px 8px; border-radius:4px; font-size:12px; box-shadow:0 1px 3px #0003; }
   footer { padding:10px 16px; color:var(--muted); font-size:12px; border-top:1px solid var(--line); }
   @media (max-width:760px){ #app{grid-template-columns:1fr; grid-template-rows: 45% 55%; } #side{order:2} }
 </style>
@@ -98,7 +98,11 @@ const $ = id => document.getElementById(id);
 const money = n => n == null ? "—" : "$" + Math.round(n).toLocaleString();
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
-const map = L.map("map", { zoomControl: true }).setView([47.6062, -122.3321], 17);
+// preferCanvas paints every parcel onto one <canvas> instead of making an SVG
+// element for each, which keeps the map responsive with tens of thousands of
+// parcels drawn. Hover and click still work; Leaflet finds the parcel under
+// the pointer itself.
+const map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([47.6062, -122.3321], 17);
 const streets = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
   maxZoom: 19, attribution: "Tiles © Esri — Esri, HERE, Garmin, OpenStreetMap contributors"
 });
@@ -132,20 +136,84 @@ function styleFor(f) {
 }
 
 // ---- parcel loading --------------------------------------------------
+// The page asks the county for parcels one grid square at a time. The squares
+// are Leaflet's zoom-16 tiles, about 400 m on a side at Seattle's latitude, so
+// a given square always produces the same request. That lets the page save
+// each square's parcels in IndexedDB and draw them again after a reload
+// without asking the county. The page fetches a saved square again once it is
+// older than CACHE_DAYS, because the county revises assessed values about once
+// a year. If IndexedDB is unavailable (some private windows), the page keeps
+// squares in memory only, as it did before.
+//
+// Drawn squares stay on the map after the view moves away, so that zooming
+// out shows everywhere you have looked. Even on a canvas, Leaflet slows down
+// as parcels pile up, so once more than MAX_DRAWN parcels are drawn, the page
+// removes the squares farthest from the view. Zoomed out below MIN_ZOOM, the
+// page fetches nothing, but it does draw saved squares that fall in the view,
+// nearest the centre first, up to the same limit.
+const OUT_FIELDS = "PIN,ADDR_FULL,POSTALCTYNAME,ZIP5,PROP_NAME,LOTSQFT,APPRLNDVAL,APPR_IMPR,PROPTYPE,KCA_ZONING,PREUSE_DESC,PLAT_NAME,OBJECTID";
+const CELL_ZOOM = 16, CACHE_DAYS = 30, MEMO_MAX = 300, MAX_FETCHES = 4, MAX_DRAWN = 40000;
+// Bump CACHE_VERSION whenever OUT_FIELDS or the shape of a saved square
+// changes, so that the page ignores squares an older version saved.
+const CACHE_VERSION = 1;
+const HIGHLIGHT = { color:"#d6246e", weight:3, fillOpacity:.7 };
+
+const drawn = new Map();  // OBJECTID -> { l: leaflet layer, cells: Set of square keys showing it }
+const shown = new Map();  // square key -> OBJECTIDs drawn for that square
+const memo = new Map();   // square key -> saved record, least recently used first
+const pending = new Set(); // square keys being looked up or fetched
+const savedKeys = new Set(); // square keys saved in IndexedDB or `memo` and not yet expired
+let wanted = new Set();   // square keys the current view needs
+let selected = null, selectedId = null, lastError = null, capped = false;
+let dropped = 0;          // squares removed to stay under MAX_DRAWN since the page loaded
+
 const layer = L.geoJSON(null, {
   style: styleFor,
   onEachFeature: (f, l) => {
     const p = f.properties;
+    drawn.set(p.OBJECTID, { l, cells: new Set() });
+    if (p.OBJECTID === selectedId) { selected = l; l.setStyle(HIGHLIGHT); }
     l.bindTooltip(`${esc(p.ADDR_FULL || "No address")}<br>${money((p.APPRLNDVAL||0)+(p.APPR_IMPR||0))}`, { sticky:true });
     l.on("click", () => select(f, l));
     l.on("mouseover", () => { if (l !== selected) l.setStyle({ weight: 3 }); });
     l.on("mouseout",  () => { if (l !== selected) layer.resetStyle(l); });
   }
 }).addTo(map);
-const seen = new Map();   // OBJECTID -> leaflet layer
-let selected = null, inflight = 0, ctrl = null;
+
+// Leaflet closes a parcel's hover label on that parcel's mouseout, but the
+// browser sometimes never delivers it, for instance when the map zooms under
+// a still pointer. Labels then piled up on the map. Only one parcel can be
+// under the pointer, so opening a label closes any other, and moving or
+// zooming the map, or the pointer leaving it, closes the open one.
+let hovered = null;
+function unhover() {
+  const l = hovered;
+  hovered = null;
+  if (!l) return;
+  l.closeTooltip();
+  if (l !== selected && map.hasLayer(l)) layer.resetStyle(l);
+}
+layer.on("tooltipopen", e => { if (hovered !== e.layer) { unhover(); hovered = e.layer; } });
+layer.on("tooltipclose", e => { if (hovered === e.layer) hovered = null; });
+map.on("movestart zoomstart", unhover);
+map.getContainer().addEventListener("mouseleave", unhover);
 
 function status(msg) { const s = $("status"); s.hidden = !msg; s.textContent = msg || ""; }
+function updateStatus() {
+  if (pending.size) status(`Loading parcels… (${pending.size} square${pending.size === 1 ? "" : "s"} left)`);
+  else if (lastError) status("Error: " + lastError);
+  else if (map.getZoom() < MIN_ZOOM) status(drawnSummary() + " Zoom in to load more.");
+  else status(null);
+}
+// Says how many parcels are drawn and whether the MAX_DRAWN limit has hidden
+// any, so that missing outlines aren't a mystery.
+function drawnSummary() {
+  const n = drawn.size.toLocaleString(), max = MAX_DRAWN.toLocaleString();
+  let s = `${n} parcels drawn.`;
+  if (capped) s += ` The limit is ${max}, so saved squares farther from the centre aren't drawn.`;
+  if (dropped) s += ` To stay under the limit of ${max}, the page has removed ${dropped} square${dropped === 1 ? "" : "s"} far from where you were looking.`;
+  return s;
+}
 
 async function query(url, params, signal) {
   const body = new URLSearchParams({ f:"geojson", outSR:"4326", ...params });
@@ -156,40 +224,183 @@ async function query(url, params, signal) {
   return j;
 }
 
-async function loadView() {
-  if (map.getZoom() < MIN_ZOOM) { status("Zoom in to see parcels"); return; }
-  ctrl?.abort(); ctrl = new AbortController();
-  const b = map.getBounds().pad(0.1);
-  status("Loading parcels…");
+// -- the saved squares, in IndexedDB --
+// Opening can wait indefinitely, for instance behind another tab's pending
+// deleteDatabase, and every square waits for it. So after three seconds the
+// page gives up on IndexedDB and keeps squares in memory only. Each page also
+// closes its connection when another tab asks to delete or upgrade the
+// database, so that it doesn't hold that tab up.
+const dbReady = new Promise(resolve => {
+  const timer = setTimeout(() => resolve(null), 3000);
+  const done = db => { clearTimeout(timer); resolve(db); };
   try {
-    let offset = 0, more = true, added = 0;
-    while (more) {
-      const j = await query(PARCELS, {
-        where: "1=1", geometry: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].join(","),
-        geometryType: "esriGeometryEnvelope", inSR: "4326", spatialRel: "esriSpatialRelIntersects",
-        outFields: "PIN,ADDR_FULL,POSTALCTYNAME,ZIP5,PROP_NAME,LOTSQFT,APPRLNDVAL,APPR_IMPR,PROPTYPE,KCA_ZONING,PREUSE_DESC,PLAT_NAME,OBJECTID",
-        resultOffset: offset, resultRecordCount: 1000
-      }, ctrl.signal);
-      for (const f of j.features) {
-        if (seen.has(f.properties.OBJECTID)) continue;
-        layer.addData(f); added++;
-        seen.set(f.properties.OBJECTID, null);
-      }
-      more = j.exceededTransferLimit === true || j.properties?.exceededTransferLimit;
-      offset += j.features.length;
-      if (!j.features.length) break;
+    const req = indexedDB.open("parcel-map", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("cells");
+    req.onsuccess = () => { const db = req.result; db.onversionchange = () => db.close(); done(db); };
+    req.onerror = () => done(null);
+  } catch { done(null); }
+});
+const fresh = rec => rec?.v === CACHE_VERSION && Date.now() - rec.t < CACHE_DAYS * 864e5;
+function dbRequest(mode, op) {
+  return dbReady.then(db => db && new Promise(resolve => {
+    try {
+      const r = op(db.transaction("cells", mode).objectStore("cells"));
+      r.onsuccess = () => resolve(r.result ?? null);
+      r.onerror = () => resolve(null);   // e.g. over the storage quota: carry on without saving
+    } catch { resolve(null); }
+  }));
+}
+const dbGet = key => dbRequest("readonly", s => s.get(key));
+const dbPut = (key, rec) => dbRequest("readwrite", s => s.put(rec, key));
+// Once per page load, list the saved squares and delete the expired ones, so
+// that the store doesn't grow forever. When that finishes, redraw the view,
+// because zoomed out it can only draw squares it knows are saved.
+dbReady.then(db => {
+  if (!db) return;
+  try {
+    db.transaction("cells", "readwrite").objectStore("cells").openCursor().onsuccess = e => {
+      const c = e.target.result;
+      if (!c) { loadView(); return; }
+      if (fresh(c.value)) savedKeys.add(c.key); else c.delete();
+      c.continue();
+    };
+  } catch {}
+});
+function remember(key, rec) {
+  savedKeys.add(key);
+  memo.delete(key); memo.set(key, rec);
+  if (memo.size > MEMO_MAX) memo.delete(memo.keys().next().value);
+}
+
+// -- the grid --
+const parseKey = key => key.split("/").map(Number);
+function centreCell() { return map.project(map.getCenter(), CELL_ZOOM).divideBy(256); }
+function distance(key, mid) { const [x, y] = parseKey(key); return (x + .5 - mid.x) ** 2 + (y + .5 - mid.y) ** 2; }
+const nearestFirst = keys => { const mid = centreCell(); return keys.sort((a, b) => distance(a, mid) - distance(b, mid)); };
+function cellRange(bounds) {
+  const nw = map.project(bounds.getNorthWest(), CELL_ZOOM).divideBy(256).floor();
+  const se = map.project(bounds.getSouthEast(), CELL_ZOOM).divideBy(256).floor();
+  return { x0: nw.x, x1: se.x, y0: nw.y, y1: se.y };
+}
+// Every square in the view. Use only at MIN_ZOOM or closer, where there are few.
+function cellsIn(bounds) {
+  const r = cellRange(bounds), keys = [];
+  for (let x = r.x0; x <= r.x1; x++) for (let y = r.y0; y <= r.y1; y++) keys.push(`${x}/${y}`);
+  return nearestFirst(keys);
+}
+// Only the saved squares in the view, which stays cheap at any zoom.
+function savedCellsIn(bounds) {
+  const r = cellRange(bounds);
+  return nearestFirst([...savedKeys].filter(key => {
+    const [x, y] = parseKey(key);
+    return x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1;
+  }));
+}
+async function fetchCell(key) {
+  const [x, y] = parseKey(key);
+  const sw = map.unproject([x * 256, (y + 1) * 256], CELL_ZOOM), ne = map.unproject([(x + 1) * 256, y * 256], CELL_ZOOM);
+  const features = [];
+  for (let offset = 0; ; ) {
+    const j = await query(PARCELS, {
+      where: "1=1", geometry: [sw.lng, sw.lat, ne.lng, ne.lat].join(","),
+      geometryType: "esriGeometryEnvelope", inSR: "4326", spatialRel: "esriSpatialRelIntersects",
+      outFields: OUT_FIELDS, resultOffset: offset, resultRecordCount: 1000
+    });
+    features.push(...j.features);
+    offset += j.features.length;
+    if (!j.features.length || !(j.exceededTransferLimit === true || j.properties?.exceededTransferLimit)) break;
+  }
+  return features;
+}
+
+// At most MAX_FETCHES requests go to the county at once. A square that the
+// view stopped needing while it waited for its turn is skipped.
+let fetching = 0;
+const waiting = [];
+async function fetchInTurn(key) {
+  while (fetching >= MAX_FETCHES) await new Promise(r => waiting.push(r));
+  fetching++;
+  try { return wanted.has(key) ? await fetchCell(key) : null; }
+  finally { fetching--; waiting.shift()?.(); }
+}
+
+// -- drawing --
+// A parcel that straddles two squares comes back in both, so `drawn` counts
+// which shown squares include each parcel and draws it only once.
+function showCell(key, features) {
+  if (shown.has(key)) return;
+  const ids = [];
+  for (const f of features) {
+    const id = f.properties.OBJECTID;
+    if (!drawn.has(id)) layer.addData(f);   // onEachFeature adds it to `drawn`
+    drawn.get(id).cells.add(key);
+    ids.push(id);
+  }
+  shown.set(key, ids);
+}
+function hideCell(key) {
+  for (const id of shown.get(key) || []) {
+    const d = drawn.get(id);
+    d.cells.delete(key);
+    if (d.cells.size) continue;
+    layer.removeLayer(d.l); drawn.delete(id);
+    if (d.l === selected) selected = null;
+  }
+  shown.delete(key);
+}
+// Removes drawn squares the view doesn't need, farthest first, until no more
+// than MAX_DRAWN parcels remain or only squares the view needs are left.
+function evict() {
+  if (drawn.size <= MAX_DRAWN) return;
+  const mid = centreCell();
+  const spare = [...shown.keys()].filter(k => !wanted.has(k)).sort((a, b) => distance(b, mid) - distance(a, mid));
+  for (const key of spare) { if (drawn.size <= MAX_DRAWN) break; hideCell(key); dropped++; }
+}
+
+// mayFetch is false when zoomed out: then the page draws a square only if it
+// is already saved.
+async function loadCell(key, mayFetch) {
+  pending.add(key); updateStatus();
+  try {
+    let rec = memo.get(key);
+    if (!fresh(rec)) rec = await dbGet(key);
+    if (!fresh(rec)) {
+      const features = mayFetch ? await fetchInTurn(key) : null;
+      rec = features && { v: CACHE_VERSION, t: Date.now(), features };
+      if (rec) dbPut(key, rec);
     }
-    if (seen.size > 6000) { layer.clearLayers(); seen.clear(); selected = null; loadView(); return; }
-    status(null);
-  } catch (e) { if (e.name !== "AbortError") status("Error: " + e.message); }
+    if (!rec) return;
+    remember(key, rec);
+    if (!wanted.has(key)) return;
+    evict();
+    // Zoomed out, stop drawing at the limit. Zoomed in, the view covers only
+    // a few squares, so always draw them.
+    if (map.getZoom() < MIN_ZOOM && drawn.size >= MAX_DRAWN) { capped = true; return; }
+    showCell(key, rec.features);
+  } catch (e) { lastError = e.message; }
+  finally { pending.delete(key); updateStatus(); }
+}
+
+function loadView() {
+  lastError = null; capped = false;
+  const zoomedIn = map.getZoom() >= MIN_ZOOM, bounds = map.getBounds().pad(0.1);
+  const keys = zoomedIn ? cellsIn(bounds) : savedCellsIn(bounds);
+  wanted = new Set(keys);
+  for (const key of keys) {
+    if (!zoomedIn && drawn.size >= MAX_DRAWN) { capped = true; break; }
+    if (!shown.has(key) && !pending.has(key)) loadCell(key, zoomedIn);
+  }
+  updateStatus();
 }
 let t; map.on("moveend", () => { clearTimeout(t); t = setTimeout(loadView, 250); });
-$("color").onchange = () => layer.setStyle(styleFor);
+$("color").onchange = () => { layer.setStyle(styleFor); selected?.setStyle(HIGHLIGHT); };
 
 // ---- detail panel ----------------------------------------------------
 function select(f, l) {
+  selectedId = f.properties.OBJECTID;
+  l = l ?? drawn.get(selectedId)?.l ?? null;   // goTo passes no layer; the parcel may already be drawn
   if (selected && selected !== l) layer.resetStyle(selected);
-  selected = l; l?.setStyle({ color:"#d6246e", weight:3, fillOpacity:.7 });
+  selected = l; l?.setStyle(HIGHLIGHT);
   const p = f.properties, tot = (p.APPRLNDVAL||0) + (p.APPR_IMPR||0);
   const ereal = "https://blue.kingcounty.com/Assessor/eRealProperty/Detail.aspx?ParcelNbr=" + encodeURIComponent(p.PIN);
   $("detail").innerHTML = `
@@ -230,7 +441,7 @@ async function search() {
   const digits = raw.replace(/[-\s]/g, "");
   const where = /^\d{6,10}$/.test(digits) ? `PIN LIKE '${digits}%'` : `ADDR_FULL LIKE '${raw.replace(/[%_]/g,"")}%'`;
   try {
-    const j = await query(PARCELS, { where, outFields: "PIN,ADDR_FULL,POSTALCTYNAME,ZIP5,PROP_NAME,LOTSQFT,APPRLNDVAL,APPR_IMPR,PROPTYPE,KCA_ZONING,PREUSE_DESC,PLAT_NAME,OBJECTID", resultRecordCount: 15, returnGeometry: "true" });
+    const j = await query(PARCELS, { where, outFields: OUT_FIELDS, resultRecordCount: 15, returnGeometry: "true" });
     ul.innerHTML = "";
     j.features.forEach(f => {
       const li = document.createElement("li");
@@ -245,11 +456,8 @@ function goTo(f) {
   const tmp = L.geoJSON(f);
   map.fitBounds(tmp.getBounds(), { maxZoom: 19 });
   $("results").innerHTML = "";
+  // If the parcel isn't drawn yet, onEachFeature highlights it when its square loads.
   select(f, null);
-  // highlight the real layer once the view has loaded it
-  map.once("moveend", () => setTimeout(() => {
-    layer.eachLayer(l => { if (l.feature.properties.OBJECTID === f.properties.OBJECTID) { selected = l; l.setStyle({ color:"#d6246e", weight:3, fillOpacity:.7 }); } });
-  }, 800));
 }
 
 // ---- about dialog and version ------------------------------------------
